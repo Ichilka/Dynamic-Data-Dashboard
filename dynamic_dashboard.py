@@ -1,97 +1,117 @@
-# Import required libraries
-from dash import Dash, dcc, html, Input, Output, State, dash_table
+"""Dynamic Data Dashboard: drop in a CSV and get a chart that suits it."""
+import json
+from pathlib import Path
+
 import pandas as pd
-import plotly.express as px
-import io
-import base64
+from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 
-# Create Dash app & Define layout
-app = Dash(__name__)
-app.title = "Dynamic CSV Dashboard"
+from analysis import SPREAD, choices, default_view, describe, draw, headline, read_upload, summarise
 
-app.layout = html.Div([
-    html.H1("Dynamic CSV Dashboard", style={'textAlign': 'center'}),
-    
-    # File upload section
-    html.Div([
-        dcc.Upload(
-            id = 'upload-data',
-            children = html.Div(['Drag and Drop or ', html.A('Select a CSV File')]),
-            style = {
-                'width': '100%',
-                'height': '60px',
-                'lineHeight': '60px',
-                'borderWidth': '1px',
-                'borderStyle': 'dashed',
-                'borderRadius': '5px',
-                'textAlign': 'center',
-                'margin': '10px'
-            },
-            multiple = False  # Only one file at a time
-        ),
+HERE = Path(__file__).parent
+SAMPLES = {
+    "sample-lottery": ("winning_lottery_numbers.csv", "Lottery draws"),
+    "sample-inventory": ("inventory_data.csv", "Shop inventory"),
+}
+KIND_NAMES = {"id": "ID", "number": "Number", "date": "Date", "list": "List of numbers",
+              "category": "Category", "text": "Text", "empty": "Empty"}
+
+app = Dash(__name__, title="Dynamic Data Dashboard")
+
+
+def picker(label, name, options=None, value=None):
+    return html.Div([html.Label(label, htmlFor=name),
+                     dcc.Dropdown(id=name, options=options or [], value=value, clearable=False, searchable=False)],
+                    className="picker")
+
+
+app.layout = html.Div(className="page", children=[
+    dcc.Store(id="data"),
+    html.Header([
+        html.H1("Dynamic Data Dashboard"),
+        html.Div(className="load", children=[
+            *[html.Button(label, id=key, n_clicks=0) for key, (_, label) in SAMPLES.items()],
+            dcc.Upload(html.Button("Open a CSV", className="primary"), id="upload", accept=".csv,text/csv", max_size=20_000_000),
+        ]),
     ]),
-    
-    # Display uploaded data table
-    html.Div(id = 'data-table-container'),
-    
-    # Graphs
-    html.Div([
-        dcc.Graph(id = 'graph-1'),
-        dcc.Graph(id = 'graph-2'),
-        dcc.Graph(id = 'graph-3'),
-    ])
+    html.P(id="message", role="status"),
+    html.Main(id="results", children=[
+        html.Section(className="panel", children=[
+            html.Div(className="pickers", children=[
+                picker("Measure", "measure"), picker("Group by", "group"),
+                picker("Show", "how", [{"label": "Average", "value": "mean"}, {"label": "Total", "value": "sum"}], "mean"),
+            ]),
+            html.H2(id="title"), html.P(id="headline"),
+            dcc.Graph(id="chart", config={"displayModeBar": False}),
+        ]),
+        html.Div(className="lower", children=[
+            html.Section([html.H2("Columns"), html.Div(id="columns")], className="panel"),
+            html.Section([html.H2("First rows"), html.Div(id="rows")], className="panel"),
+        ]),
+    ]),
 ])
 
-# Function to parse uploaded file
-def parse_contents(contents):
-    content_type, content_string = contents.split(',')
-    decoded = base64.b64decode(content_string).decode('utf-8')
-    return pd.read_csv(io.StringIO(decoded))
 
-# Callback for processing uploaded data
 @app.callback(
-    [Output('data-table-container', 'children'),
-     Output('graph-1', 'figure'),
-     Output('graph-2', 'figure'),
-     Output('graph-3', 'figure')],
-    [Input('upload-data', 'contents')],
-    [State('upload-data', 'filename')]
+    Output("data", "data"), Output("message", "children"),
+    Input("upload", "contents"), *[Input(key, "n_clicks") for key in SAMPLES], State("upload", "filename"),
 )
-def update_dashboard(contents, filename):
-    if contents is None:
-        return html.Div("No data uploaded yet."), {}, {}, {}
-    
-    # Parse uploaded file
+def load(contents, *rest):
+    filename = rest[-1]
     try:
-        data = parse_contents(contents)
-    except Exception as e:
-        return html.Div(f"Error processing {filename}: {str(e)}"), {}, {}, {}
-    
-    # Display table
-    table = dash_table.DataTable(
-        data=data.head().to_dict('records'),
-        columns=[{"name": i, "id": i} for i in data.columns],
-        style_table={'overflowX': 'auto'}
-    )
-    
-    # Generate graphs dynamically based on columns
-    if len(data.columns) >= 2:
-        fig1 = px.bar(data, x=data.columns[0], y=data.columns[1], title=f"{data.columns[1]} by {data.columns[0]}")
-    else:
-        fig1 = {}
+        if ctx.triggered_id == "upload" and contents:
+            table, name = read_upload(contents), filename
+        else:
+            name = SAMPLES.get(ctx.triggered_id, SAMPLES["sample-lottery"])[0]
+            table = pd.read_csv(HERE / name)
+    except Exception as error:
+        return no_update, f"Could not read {filename}. {error}"
+    return table.to_json(orient="split", date_format="iso"), f"{name}, {len(table):,} rows and {len(table.columns)} columns"
 
-    if len(data.columns) >= 3:
-        fig2 = px.line(data, x=data.columns[0], y=data.columns[2], title=f"{data.columns[2]} over {data.columns[0]}")
-    else:
-        fig2 = {}
 
-    if len(data.columns) >= 4:
-        fig3 = px.pie(data, names=data.columns[3], title=f"Distribution of {data.columns[3]}")
-    else:
-        fig3 = {}
+def grid(header, rows):
+    return html.Table([
+        html.Thead(html.Tr([html.Th(str(name)) for name in header])),
+        html.Tbody([html.Tr([html.Td(str(cell)) for cell in row]) for row in rows]),
+    ])
 
-    return table, fig1, fig2, fig3
 
-# Run the app
-if __name__ == '__main__':
-    app.run_server(debug = True)
+def unpack(data):
+    # Build the table from plain JSON, so pandas does not guess at dates again.
+    table = pd.DataFrame(**json.loads(data))
+    return table, describe(table)
+
+
+@app.callback(
+    Output("measure", "options"), Output("measure", "value"), Output("group", "options"), Output("group", "value"),
+    Output("columns", "children"), Output("rows", "children"), Input("data", "data"), prevent_initial_call=True,
+)
+def show_table(data):
+    table, kinds = unpack(data)
+    measures, groups = choices(kinds)
+    measure, group = default_view(kinds)
+    listing = grid(["Name", "Read as", "Different values"],
+                   [[c, KIND_NAMES[k], f"{table[c].nunique():,}"] for c, k in kinds.items()])
+    preview = grid(table.columns, table.convert_dtypes().head(8).astype("string").fillna("").to_numpy().tolist())
+    return measures, measure, groups + [SPREAD], group, listing, preview
+
+
+@app.callback(
+    Output("title", "children"), Output("headline", "children"), Output("chart", "figure"),
+    Output("group", "disabled"), Output("how", "disabled"),
+    Input("measure", "value"), Input("group", "value"), Input("how", "value"), State("data", "data"),
+    prevent_initial_call=True,
+)
+def show_chart(measure, group, how, data):
+    if not data:
+        return no_update
+    table, kinds = unpack(data)
+    if measure not in kinds or (group != SPREAD and group not in kinds):
+        empty = pd.DataFrame({"label": [], "value": []})
+        return "No numbers to chart", "This file has no number columns, but you can still read it below.", draw(empty, "line", ""), True, True
+    summary, chart, title = summarise(table, kinds, measure, group, how)
+    is_list = kinds[measure] == "list"
+    return title, headline(summary, chart, measure), draw(summary, chart, measure), is_list, chart == "spread"
+
+
+if __name__ == "__main__":
+    app.run()
